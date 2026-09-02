@@ -132,6 +132,120 @@ func newTestMessageStore(t *testing.T) *MessageStore {
 	return &MessageStore{db: db}
 }
 
+func TestExtractTextContentSingleContactCard(t *testing.T) {
+	msg := &waProto.Message{
+		ContactMessage: &waProto.ContactMessage{
+			DisplayName: proto.String("Vinod Sky Infotech"),
+			Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Vinod Sky Infotech\nTEL;TYPE=CELL:+91 98765-43210\nTEL;TYPE=WORK:080 4123 4567\nEND:VCARD"),
+		},
+	}
+
+	got := extractTextContent(msg)
+	want := "Contact: Vinod Sky Infotech — +919876543210, 08041234567"
+	if got != want {
+		t.Fatalf("extractTextContent() = %q, want %q", got, want)
+	}
+}
+
+func TestExtractTextContentMultipleContactCards(t *testing.T) {
+	msg := &waProto.Message{
+		ContactsArrayMessage: &waProto.ContactsArrayMessage{
+			Contacts: []*waProto.ContactMessage{
+				{
+					DisplayName: proto.String("Electrician"),
+					Vcard:       proto.String("BEGIN:VCARD\nTEL;TYPE=CELL:+91 90000 00001\nEND:VCARD"),
+				},
+				{
+					DisplayName: proto.String("Plumber"),
+					Vcard:       proto.String("BEGIN:VCARD\nTEL;TYPE=CELL:+91-90000-00002\nEND:VCARD"),
+				},
+			},
+		},
+	}
+
+	got := extractTextContent(msg)
+	want := "Contact: Electrician — +919000000001\nContact: Plumber — +919000000002"
+	if got != want {
+		t.Fatalf("extractTextContent() = %q, want %q", got, want)
+	}
+}
+
+func TestExtractTextContentContactCardOmitsMissingFields(t *testing.T) {
+	tests := []struct {
+		name        string
+		displayName string
+		vcard       string
+		want        string
+	}{
+		{
+			name:  "missing display name",
+			vcard: "BEGIN:VCARD\nTEL;TYPE=CELL:+91 90000 00003\nEND:VCARD",
+			want:  "Contact: +919000000003",
+		},
+		{
+			name:        "missing phone number",
+			displayName: "Security Desk",
+			vcard:       "BEGIN:VCARD\nFN:Security Desk\nEND:VCARD",
+			want:        "Contact: Security Desk",
+		},
+		{
+			name:  "missing name and phone number",
+			vcard: "BEGIN:VCARD\nVERSION:3.0\nEND:VCARD",
+			want:  "Contact",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{
+					DisplayName: proto.String(tt.displayName),
+					Vcard:       proto.String(tt.vcard),
+				},
+			}
+			if got := extractTextContent(msg); got != tt.want {
+				t.Fatalf("extractTextContent() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestExtractMediaInfoMarksContactCards(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  *waProto.Message
+	}{
+		{
+			name: "single contact",
+			msg: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{DisplayName: proto.String("Electrician")},
+			},
+		},
+		{
+			name: "multiple contacts",
+			msg: &waProto.Message{
+				ContactsArrayMessage: &waProto.ContactsArrayMessage{
+					Contacts: []*waProto.ContactMessage{{DisplayName: proto.String("Electrician")}},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(
+				tt.msg, time.Unix(0, 0), "message-id",
+			)
+			if mediaType != "contact" {
+				t.Fatalf("mediaType = %q, want contact", mediaType)
+			}
+			if filename != "" || url != "" || mediaKey != nil || fileSHA256 != nil || fileEncSHA256 != nil || fileLength != 0 {
+				t.Fatalf("contact card unexpectedly exposed media metadata")
+			}
+		})
+	}
+}
+
 func TestOpenWhatsmeowContactsDB_MissingPathDoesNotCreateDB(t *testing.T) {
 	missingPath := filepath.Join(t.TempDir(), "whatsapp.db")
 
@@ -1079,6 +1193,57 @@ func TestHandleHistorySync_LIDParticipant_ResolvedViaStore(t *testing.T) {
 	if got != participantPhone.User {
 		t.Errorf("history-sync sender = %q, want resolved phone user %q (raw LID was %q)",
 			got, participantPhone.User, participantLID.User)
+	}
+}
+
+func TestHandleHistorySyncStoresContactCardContent(t *testing.T) {
+	chatJID := phonePN.String()
+	client := newTestClientWithSelf(&mockLIDStore{}, selfPhone)
+	ms := newTestMessageStore(t)
+
+	historySync := &events.HistorySync{
+		Data: &waProto.HistorySync{
+			SyncType: waProto.HistorySync_RECENT.Enum(),
+			Conversations: []*waProto.Conversation{
+				{
+					ID: proto.String(chatJID),
+					Messages: []*waProto.HistorySyncMsg{
+						{
+							Message: &waProto.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									ID:     proto.String("hist-contact-001"),
+									FromMe: proto.Bool(false),
+								},
+								MessageTimestamp: proto.Uint64(uint64(time.Now().Unix())),
+								Message: &waProto.Message{
+									ContactMessage: &waProto.ContactMessage{
+										DisplayName: proto.String("Electrician"),
+										Vcard:       proto.String("BEGIN:VCARD\nTEL;TYPE=CELL:+91 90000 00001\nEND:VCARD"),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	handleHistorySync(client, ms, historySync, testLogger())
+
+	var content, mediaType string
+	err := ms.db.QueryRow(
+		"SELECT content, media_type FROM messages WHERE id = ? AND chat_jid = ?",
+		"hist-contact-001", chatJID,
+	).Scan(&content, &mediaType)
+	if err != nil {
+		t.Fatalf("query stored contact card: %v", err)
+	}
+	if content != "Contact: Electrician — +919000000001" {
+		t.Fatalf("content = %q, want extracted contact details", content)
+	}
+	if mediaType != "contact" {
+		t.Fatalf("mediaType = %q, want contact", mediaType)
 	}
 }
 

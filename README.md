@@ -166,6 +166,10 @@ Resolve a WhatsApp contact name from a phone number, LID, or full JID.
 
 Get messages with filters, date ranges, and sorting.
 
+Shared contact cards are returned as `media_type = "contact"`. Their searchable
+`content` contains only the display name and normalized phone number(s); the raw
+vCard and its other fields are not retained.
+
 **Parameters:**
 
 - `chat_jid` (optional): Filter by specific chat JID

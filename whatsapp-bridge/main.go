@@ -1003,6 +1003,18 @@ func extractTextContent(msg *waProto.Message) string {
 	} else if extendedText := msg.GetExtendedTextMessage(); extendedText != nil {
 		return extendedText.GetText()
 	}
+	if contact := msg.GetContactMessage(); contact != nil {
+		return formatContactCard(contact)
+	}
+	if contacts := msg.GetContactsArrayMessage(); contacts != nil {
+		formatted := make([]string, 0, len(contacts.GetContacts()))
+		for _, contact := range contacts.GetContacts() {
+			if contact != nil {
+				formatted = append(formatted, formatContactCard(contact))
+			}
+		}
+		return strings.Join(formatted, "\n")
+	}
 
 	// Captions on media messages — surface them as searchable content
 	// alongside the media itself. Audio messages don't carry captions.
@@ -1059,6 +1071,81 @@ func extractTextContent(msg *waProto.Message) string {
 	}
 
 	return ""
+}
+
+func formatContactCard(contact *waProto.ContactMessage) string {
+	name := strings.TrimSpace(contact.GetDisplayName())
+	phoneNumbers := extractContactPhoneNumbers(contact.GetVcard())
+
+	switch {
+	case name != "" && len(phoneNumbers) > 0:
+		return "Contact: " + name + " — " + strings.Join(phoneNumbers, ", ")
+	case name != "":
+		return "Contact: " + name
+	case len(phoneNumbers) > 0:
+		return "Contact: " + strings.Join(phoneNumbers, ", ")
+	default:
+		return "Contact"
+	}
+}
+
+func extractContactPhoneNumbers(vcard string) []string {
+	lines := strings.Split(strings.ReplaceAll(vcard, "\r\n", "\n"), "\n")
+	unfolded := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if len(unfolded) > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) {
+			unfolded[len(unfolded)-1] += strings.TrimLeft(line, " \t")
+			continue
+		}
+		unfolded = append(unfolded, line)
+	}
+
+	phoneNumbers := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, line := range unfolded {
+		separator := strings.IndexByte(line, ':')
+		if separator < 0 {
+			continue
+		}
+		property := strings.SplitN(line[:separator], ";", 2)[0]
+		if dot := strings.LastIndexByte(property, '.'); dot >= 0 {
+			property = property[dot+1:]
+		}
+		if !strings.EqualFold(property, "TEL") {
+			continue
+		}
+
+		phone := normalizeContactPhone(line[separator+1:])
+		if phone == "" {
+			continue
+		}
+		if _, exists := seen[phone]; exists {
+			continue
+		}
+		seen[phone] = struct{}{}
+		phoneNumbers = append(phoneNumbers, phone)
+	}
+	return phoneNumbers
+}
+
+func normalizeContactPhone(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(strings.ToLower(value), "tel:") {
+		value = value[len("tel:"):]
+	}
+
+	var normalized strings.Builder
+	for _, char := range value {
+		if char >= '0' && char <= '9' {
+			normalized.WriteRune(char)
+		} else if char == '+' && normalized.Len() == 0 {
+			normalized.WriteRune(char)
+		}
+	}
+	if normalized.String() == "+" {
+		return ""
+	}
+	return normalized.String()
 }
 
 // SendMessageResponse represents the response for the send message API
@@ -1632,6 +1719,9 @@ func extractMentionedJIDs(msg *waProto.Message) []string {
 func extractMediaInfo(msg *waProto.Message, msgTimestamp time.Time, msgID string) (mediaType string, filename string, url string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
 	if msg == nil {
 		return "", "", "", nil, nil, nil, 0
+	}
+	if msg.GetContactMessage() != nil || msg.GetContactsArrayMessage() != nil {
+		return "contact", "", "", nil, nil, nil, 0
 	}
 
 	// Use message timestamp for filename, fallback to current time if zero
@@ -3399,15 +3489,8 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
-				// Extract text content
-				var content string
-				if msg.Message.Message != nil {
-					if conv := msg.Message.Message.GetConversation(); conv != "" {
-						content = conv
-					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-						content = ext.GetText()
-					}
-				}
+				// Keep history-sync extraction aligned with live message handling.
+				content := extractTextContent(msg.Message.Message)
 
 				// Extract media info - pass message timestamp + ID for unique filenames
 				var mediaType, filename, url string
